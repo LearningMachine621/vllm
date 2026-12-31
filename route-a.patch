@@ -1,0 +1,875 @@
+diff --git a/.buildkite/test_areas/kernels.yaml b/.buildkite/test_areas/kernels.yaml
+index 2dafc12..9ff5c4f 100644
+--- a/.buildkite/test_areas/kernels.yaml
++++ b/.buildkite/test_areas/kernels.yaml
+@@ -139,6 +139,12 @@ steps:
+   timeout_in_minutes: 30
+   device: h100
+   source_file_dependencies:
++  - csrc/attention/dsa/
++  - vllm/models/deepseek_v41/nvidia/ops/o_proj.py
++  - vllm/model_executor/kernels/linear/fp8/
++  - vllm/model_executor/layers/quantization/online/fp8.py
++  - vllm/model_executor/layers/quantization/utils/quant_utils.py
++  - tests/kernels/test_sm90_wo_a_fp8.py
+   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
+   - vllm/models/deepseek_v4/common/ops/
+   - tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
+@@ -160,6 +166,7 @@ steps:
+   commands:
+     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
+     - pytest -v -s tests/kernels/test_top_k_per_row.py
++    - pytest -v -s tests/kernels/test_sm90_wo_a_fp8.py
+     # DeepSeek-V4.1 CuTe DSL mHC boundary on SM90
+     - pytest -v -s tests/kernels/mhc/test_mhc_kernels.py -k boundary
+     - >-
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0b88f29..dc5d3d7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -580,6 +580,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+                      "${CUDA_ARCHS}")
+     endif()
+ 
++  optional_cuda_sources(sm90_wo_a_fp8
++    ARCHS 12.8: 9.0a
++    SRCS
++      "csrc/attention/dsa/sm90_wo_a_fp8.cu"
++      "csrc/attention/dsa/sm90_wo_a_fp8_64.cu"
++      "csrc/attention/dsa/sm90_wo_a_fp8_128.cu"
++  )
++
+   optional_cuda_sources(dsv3_fused_a_gemm
+     ARCHS ${SM90_PLUS_ARCHS}
+     SRCS "csrc/dsv3_fused_a_gemm.cu"
+diff --git a/csrc/attention/dsa/sm90_wo_a_fp8.cu b/csrc/attention/dsa/sm90_wo_a_fp8.cu
+new file mode 100644
+index 0000000..c655fe2
+--- /dev/null
++++ b/csrc/attention/dsa/sm90_wo_a_fp8.cu
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++#include "torch_utils.h"
++#include <torch/csrc/stable/library.h>
++#include <torch/headeronly/core/ScalarType.h>
++#include <cudaTypedefs.h>
++
++#include "sm90_wo_a_fp8.h"
++
++namespace {
++
++// As in fused_mqa_topk, resolve the driver API without linking libcuda.
++CUtensorMap tensor_map(void* ptr, CUtensorMapDataType dtype, int k, int rows,
++                       int64_t stride1, int64_t stride2, int bk, int br,
++                       CUtensorMapSwizzle sw) {
++  static const auto encode = [] {
++    void* p = nullptr;
++    cudaDriverEntryPointQueryResult status;
++    auto err = cudaGetDriverEntryPointByVersion(
++        "cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &status);
++    STD_TORCH_CHECK(err == cudaSuccess && status == cudaDriverEntryPointSuccess,
++                    "cuTensorMapEncodeTiled unavailable");
++    return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(p);
++  }();
++  cuuint64_t sizes[] = {cuuint64_t(k), cuuint64_t(rows), 8};
++  cuuint64_t strides[] = {cuuint64_t(stride1), cuuint64_t(stride2)};
++  cuuint32_t box[] = {cuuint32_t(bk), cuuint32_t(br), 1};
++  cuuint32_t steps[] = {1, 1, 1};
++  CUtensorMap tm;
++  auto err = encode(&tm, dtype, 3, ptr, sizes, strides, box, steps,
++                    CU_TENSOR_MAP_INTERLEAVE_NONE, sw,
++                    CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
++                    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
++  STD_TORCH_CHECK(err == CUDA_SUCCESS,
++                  "wo_a TMA descriptor failed: ", int(err));
++  return tm;
++}
++
++using torch::headeronly::ScalarType;
++using torch::stable::Tensor;
++
++void sm90_wo_a_fp8_out(const Tensor& a, const Tensor& sa, const Tensor& b,
++                       const Tensor& sb, Tensor& q, Tensor& s) {
++  STD_TORCH_CHECK(a.is_cuda(), "wo_a expects CUDA tensors");
++  auto dev = a.get_device_index();
++  auto check = [dev](const Tensor& x, ScalarType type, const char* name) {
++    STD_TORCH_CHECK(
++        x.is_cuda() && x.get_device_index() == dev && x.scalar_type() == type,
++        name, " has incorrect dtype or device");
++    STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, name,
++                    " must be 16-byte aligned");
++  };
++  check(a, ScalarType::Float8_e4m3fn, "activation");
++  check(b, ScalarType::Float8_e4m3fn, "weight");
++  check(sa, ScalarType::Float, "activation scales");
++  check(sb, ScalarType::Float, "weight scales");
++  check(q, ScalarType::Float8_e4m3fn, "output");
++  check(s, ScalarType::Float, "output scales");
++  STD_TORCH_CHECK(a.dim() == 3 && a.size(1) == 8 && a.size(2) == 4096 &&
++                      a.stride(2) == 1 && a.stride(0) % 16 == 0 &&
++                      a.stride(1) % 16 == 0,
++                  "Expected [M, 8, 4096] with 16-byte aligned rows");
++  const auto m = a.size(0);
++  STD_TORCH_CHECK(m < (1 << 21), "wo_a token count exceeds indexing range");
++  const auto pitch = (m + 3) & ~3LL;
++  STD_TORCH_CHECK(b.dim() == 3 && b.size(0) == 8 && b.size(1) == 1024 &&
++                      b.size(2) == 4096 && b.is_contiguous(),
++                  "Expected contiguous grouped weights [8, 1024, 4096]");
++  STD_TORCH_CHECK(sa.dim() == 3 && sa.size(0) == m && sa.size(1) == 8 &&
++                      sa.size(2) == 32 && sa.stride(0) == 1 &&
++                      sa.stride(1) == 32 * pitch && sa.stride(2) == pitch,
++                  "Expected column-major TMA activation scales [M, 8, 32]");
++  STD_TORCH_CHECK(sb.dim() == 3 && sb.size(0) == 8 && sb.size(1) == 8 &&
++                      sb.size(2) == 32 && sb.stride(0) < (1 << 25) &&
++                      sb.stride(1) < (1 << 25) && sb.stride(2) < (1 << 25),
++                  "Expected grouped weight scales [8, 8, 32]");
++  STD_TORCH_CHECK(
++      q.dim() == 2 && q.size(0) == m && q.size(1) == 8192 && q.is_contiguous(),
++      "Expected contiguous output [M, 8192]");
++  STD_TORCH_CHECK(s.dim() == 2 && s.size(0) == m && s.size(1) == 64 &&
++                      s.stride(0) == 1 && s.stride(1) == pitch,
++                  "Expected column-major TMA output scales [M, 64]");
++  if (m == 0) return;
++  const torch::stable::accelerator::DeviceGuard guard(dev);
++  STD_TORCH_CHECK(get_device_prop()->major == 9,
++                  "wo_a FP8 output requires SM90");
++  using namespace vllm::sm90_wo_a;
++  const int bm = m <= 128 ? 64 : 128;
++  Params p{
++      tensor_map(a.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 4096, m,
++                 a.stride(0), a.stride(1), 128, bm, CU_TENSOR_MAP_SWIZZLE_128B),
++      tensor_map(b.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 4096, 1024, 4096,
++                 1024 * 4096, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B),
++      tensor_map(sa.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_FLOAT32, m, 32,
++                 sa.stride(2) * 4, sa.stride(1) * 4, bm, 1,
++                 CU_TENSOR_MAP_SWIZZLE_NONE),
++      sb.const_data_ptr<float>(),
++      int(sb.stride(0)),
++      int(sb.stride(1)),
++      int(sb.stride(2)),
++      int(m),
++      static_cast<uint4*>(q.mutable_data_ptr()),
++      s.mutable_data_ptr<float>()};
++  const auto stream = get_current_cuda_stream(dev);
++  const auto err = bm == 64 ? launch_64(p, stream) : launch_128(p, stream);
++  STD_TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
++}
++
++}  // namespace
++
++STABLE_TORCH_LIBRARY_FRAGMENT(_C, m) {
++  m.def(
++      "sm90_wo_a_fp8_out(Tensor a, Tensor sa, Tensor b, Tensor sb, "
++      "Tensor! q, Tensor! s) -> ()");
++}
++
++STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
++  m.impl("sm90_wo_a_fp8_out", TORCH_BOX(&sm90_wo_a_fp8_out));
++}
+diff --git a/csrc/attention/dsa/sm90_wo_a_fp8.h b/csrc/attention/dsa/sm90_wo_a_fp8.h
+new file mode 100644
+index 0000000..a74ca59
+--- /dev/null
++++ b/csrc/attention/dsa/sm90_wo_a_fp8.h
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++#pragma once
++
++#include <cuda.h>
++#include <cuda_runtime.h>
++
++namespace vllm::sm90_wo_a {
++
++struct Params {
++  CUtensorMap a, b, sa;
++  const float* sb;
++  int sb0, sb1, sb2;
++  int m;
++  uint4* q;
++  float* s;
++};
++
++cudaError_t launch_64(const Params& p, cudaStream_t stream);
++cudaError_t launch_128(const Params& p, cudaStream_t stream);
++
++}  // namespace vllm::sm90_wo_a
+diff --git a/csrc/attention/dsa/sm90_wo_a_fp8_128.cu b/csrc/attention/dsa/sm90_wo_a_fp8_128.cu
+new file mode 100644
+index 0000000..d0503fd
+--- /dev/null
++++ b/csrc/attention/dsa/sm90_wo_a_fp8_128.cu
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++#include "sm90_wo_a_fp8_kernel.cuh"
++
++namespace vllm::sm90_wo_a {
++
++cudaError_t launch_128(const Params& p, cudaStream_t stream) {
++  return launch<128, 6>(p, stream);
++}
++
++}  // namespace vllm::sm90_wo_a
+diff --git a/csrc/attention/dsa/sm90_wo_a_fp8_64.cu b/csrc/attention/dsa/sm90_wo_a_fp8_64.cu
+new file mode 100644
+index 0000000..8e23fc8
+--- /dev/null
++++ b/csrc/attention/dsa/sm90_wo_a_fp8_64.cu
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++#include "sm90_wo_a_fp8_kernel.cuh"
++
++namespace vllm::sm90_wo_a {
++
++cudaError_t launch_64(const Params& p, cudaStream_t stream) {
++  return launch<64, 8>(p, stream);
++}
++
++}  // namespace vllm::sm90_wo_a
+diff --git a/csrc/attention/dsa/sm90_wo_a_fp8_kernel.cuh b/csrc/attention/dsa/sm90_wo_a_fp8_kernel.cuh
+new file mode 100644
+index 0000000..3dd5fa0
+--- /dev/null
++++ b/csrc/attention/dsa/sm90_wo_a_fp8_kernel.cuh
+@@ -0,0 +1,202 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++// Hopper grouped output projection. One CTA owns a full 128-column
++// quantization group, so no inter-CTA reduction or BF16 workspace is needed.
++#pragma once
++
++#include "sm90_wo_a_fp8.h"
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <utility>
++
++#include <cutlass/arch/barrier.h>
++#include <cutlass/arch/reg_reconfig.h>
++#include <cute/arch/copy_sm90_desc.hpp>
++#include <cute/arch/copy_sm90_tma.hpp>
++#include <cute/arch/mma_sm90_gmma.hpp>
++
++namespace vllm::sm90_wo_a {
++namespace {
++using Barrier = cutlass::arch::ClusterTransactionBarrier;
++using Load = cute::SM90_TMA_LOAD_3D;
++
++template <int BM, int Stages>
++struct Shared {
++  alignas(1024) unsigned char a[Stages][BM * 128];
++  alignas(1024) unsigned char b[Stages][128 * 128];
++  alignas(128) float sa[Stages][BM];
++  float sb[32];
++  uint64_t full[Stages];
++  uint64_t empty[Stages];
++  alignas(128) uint4 scratch[BM][8];
++};
++
++__device__ __forceinline__ uint64_t matrix_desc(const unsigned char* p) {
++  // WGMMA K-major, 128 B swizzle, 1024 B between groups of eight rows.
++  return (__cvta_generic_to_shared(p) >> 4) | (64ull << 32) | (1ull << 62);
++}
++
++template <size_t... I>
++__device__ __forceinline__ void mma(uint64_t a, uint64_t b, float* acc,
++                                    bool add, std::index_sequence<I...>) {
++  using namespace cute::SM90::GMMA;
++  MMA_64x128x32_F32E4M3E4M3_SS_TN<>::fma(a, b, acc[I]...,
++                                         add ? ScaleOut::One : ScaleOut::Zero);
++}
++
++__device__ __forceinline__ uint32_t quant_pair(__nv_bfloat162 x, float inv) {
++  float2 a = __bfloat1622float2(x);
++  return __nv_cvt_float2_to_fp8x2(make_float2(a.x * inv, a.y * inv),
++                                  __NV_SATFINITE, __NV_E4M3);
++}
++
++__device__ __forceinline__ void epilogue(float* acc, uint4 scratch[][8],
++                                         uint4* q, float* s, int m, int row0,
++                                         int col_block) {
++  // Each quad owns two rows, each lane owns a pair of values every 8 columns.
++  int lane = threadIdx.x & 31;
++  int warp_row = (threadIdx.x / 32) * 16;
++#pragma unroll
++  for (int h = 0; h < 2; h++) {
++    const int row = warp_row + lane / 4 + h * 8;
++    __nv_bfloat162 pairs[16];
++    __nv_bfloat162 hi = __float2bfloat162_rn(0.f);
++#pragma unroll
++    for (int j = 0; j < 16; ++j) {
++      // Reproduce the unfused BF16 materialization before quantization.
++      pairs[j] = __float22bfloat162_rn(
++          make_float2(acc[4 * j + 2 * h], acc[4 * j + 2 * h + 1]));
++      hi = __hmax2(hi, __habs2(pairs[j]));
++    }
++    float2 halves = __bfloat1622float2(hi);
++    float maximum = fmaxf(halves.x, halves.y);
++    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 2));
++    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 1));
++    // Round up to the next power of two with the same scale floor as
++    // per_token_group_fp8_quant.
++    const auto raw = __float_as_uint(fmaxf(maximum * (1.f / 448.f), 1.e-10f));
++    const auto e = (raw + 0x7fffffu) & 0x7f800000u;
++    const float inv = __uint_as_float(0x7f000000u - e);
++    if ((lane & 3) == 0 && row0 + row < m) {
++      s[col_block * ((m + 3) & ~3) + row0 + row] = __uint_as_float(e);
++    }
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      unsigned lo = quant_pair(pairs[2 * j], inv);
++      unsigned up = quant_pair(pairs[2 * j + 1], inv);
++      auto* dst = reinterpret_cast<unsigned*>(&scratch[row][j ^ (row & 7)]);
++      dst[lane & 3] = lo | (up << 16);
++    }
++  }
++  __syncwarp();
++#pragma unroll
++  for (int t = 0; t < 4; ++t) {
++    int r = warp_row + 4 * t + lane / 8;
++    int c = lane & 7;
++    uint4 p = scratch[r][c ^ (r & 7)];
++    uint4 v = make_uint4(
++        __byte_perm(p.x, p.y, 0x5410), __byte_perm(p.z, p.w, 0x5410),
++        __byte_perm(p.x, p.y, 0x7632), __byte_perm(p.z, p.w, 0x7632));
++    if (row0 + r < m) {
++      q[(row0 + r) * 512 + col_block * 8 + c] = v;
++    }
++  }
++}
++
++template <int BM, int Stages>
++__global__ __launch_bounds__(BM * 2 + 128, 1) void project(
++    const __grid_constant__ CUtensorMap map_a,
++    const __grid_constant__ CUtensorMap map_b,
++    const __grid_constant__ CUtensorMap map_sa, const float* sb, int sb0,
++    int sb1, int sb2, int m, uint4* q, float* s) {
++  constexpr int math_threads = BM * 2;
++  extern __shared__ __align__(1024) unsigned char buf[];
++  auto& sm = *reinterpret_cast<Shared<BM, Stages>*>(buf);
++  auto* full = reinterpret_cast<Barrier*>(sm.full);
++  auto* empty = reinterpret_cast<Barrier*>(sm.empty);
++  const int group = blockIdx.z;
++  const int n = blockIdx.x;
++  const int col = 8 * group + n;
++  const int row0 = blockIdx.y * BM;
++  const int tid = threadIdx.x;
++
++  if (tid == math_threads) {
++    cute::prefetch_tma_descriptor(&map_a);
++    cute::prefetch_tma_descriptor(&map_b);
++    cute::prefetch_tma_descriptor(&map_sa);
++#pragma unroll
++    for (int j = 0; j < Stages; ++j) {
++      full[j].init(1);
++      empty[j].init(math_threads / 32);
++    }
++    cutlass::arch::fence_barrier_init();
++  }
++  __syncthreads();
++
++  if (tid >= math_threads) {
++    cutlass::arch::warpgroup_reg_dealloc<40>();
++    if (tid == math_threads) {
++      constexpr uint64_t hint =
++          static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_NORMAL);
++#pragma unroll 4
++      for (int k = 0; k < 32; ++k) {
++        const int st = k % Stages;
++        if (k >= Stages) empty[st].wait(((k / Stages) - 1) & 1);
++        full[st].arrive_and_expect_tx((BM + 128) * 128 + BM * 4);
++        Load::copy(&map_a, &sm.full[st], hint, sm.a[st], k * 128, row0, group);
++        Load::copy(&map_b, &sm.full[st], hint, sm.b[st], k * 128, n * 128,
++                   group);
++        Load::copy(&map_sa, &sm.full[st], hint, sm.sa[st], row0, k, group);
++      }
++    }
++    return;
++  }
++  cutlass::arch::warpgroup_reg_alloc<232>();
++  // Overlap the single 128-byte weight-scale load with the TMA prologue.
++  if (tid < 32) sm.sb[tid] = sb[group * sb0 + n * sb1 + tid * sb2];
++  cutlass::arch::NamedBarrier::sync(math_threads, 0);
++  const int a_row = (tid >> 7) * 64;
++  const int r = (tid >> 5) * 16 + (tid & 31) / 4;
++  float acc[64] = {};
++  float partial[64] = {};
++#pragma unroll 8
++  for (int k = 0; k < 32; ++k) {
++    const int st = k % Stages;
++    float wx = sm.sb[k];
++    full[st].wait((k / Stages) & 1);
++    float lo = sm.sa[st][r] * wx;
++    float hi = sm.sa[st][r + 8] * wx;
++    uint64_t a = matrix_desc(sm.a[st] + a_row * 128);
++    uint64_t b = matrix_desc(sm.b[st]);
++    cute::warpgroup_arrive();
++#pragma unroll
++    for (int i = 0; i < 4; ++i)
++      mma(a + 2 * i, b + 2 * i, partial, i != 0,
++          std::make_index_sequence<64>{});
++    cute::warpgroup_commit_batch();
++    cute::warpgroup_wait<0>();
++#pragma unroll
++    for (int i = 0; i < 64; ++i) cute::warpgroup_fence_operand(partial[i]);
++    if ((tid & 31) == 0) empty[st].arrive();
++#pragma unroll
++    for (int i = 0; i < 64; ++i)
++      acc[i] = fmaf(partial[i], (i & 2) ? hi : lo, acc[i]);
++  }
++  epilogue(acc, sm.scratch, q, s, m, row0, col);
++}
++
++template <int BM, int Stages>
++cudaError_t launch(const Params& p, cudaStream_t stream) {
++  constexpr int smem = sizeof(Shared<BM, Stages>);
++  static_assert(smem <= 227 * 1024);
++  auto err = cudaFuncSetAttribute(
++      project<BM, Stages>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
++  if (err != cudaSuccess) return err;
++  const dim3 grid(8, (p.m + BM - 1) / BM, 8);
++  project<BM, Stages><<<grid, BM * 2 + 128, smem, stream>>>(
++      p.a, p.b, p.sa, p.sb, p.sb0, p.sb1, p.sb2, p.m, p.q, p.s);
++  return cudaGetLastError();
++}
++
++}  // namespace
++}  // namespace vllm::sm90_wo_a
+diff --git a/docs/features/quantization/online.md b/docs/features/quantization/online.md
+index 59c0d60..05cf74b 100644
+--- a/docs/features/quantization/online.md
++++ b/docs/features/quantization/online.md
+@@ -272,6 +272,25 @@ VLLM_ROCM_USE_AITER=1 vllm serve mistralai/Mistral-Large-4-1T-A52B \
+ 
+     Checkpoint-exclusion policy is not enforced by online quantization/re-quantization. Only exclusion through `--quantization-config.targets`/`--quantization-config.ignore` is enforced. 
+ 
++### Hopper FP8 output projections on DeepSeek-V4.1-Flash
++
++To select block FP8 for both output projections of the 40 main layers, use
++the following target in a TP1 deployment:
++
++```bash
++--quantization-config '{"targets":{"re:^(?:language_model[.])?model[.]layers[.](?:[0-9]|[1-3][0-9])[.]attn[.]wo_[ab]$":"fp8_per_block"}}'
++```
++
++On SM90, the grouped `wo_a` GEMM can quantize its result directly for
++`wo_b`. It rounds the accumulator to BF16 in registers and emits E4M3
++with one power-of-two FP32 scale per 128 columns. The fused path requires
++the CUDA FP8 quantizer, DeepGEMM with E8M0 and TMA-aligned scales, and a
++compatible `wo_b` backend. The dynamic FlashInfer/DeepGEMM backend keeps
++its small-batch path. Batches outside 32–2,048 local token rows, adapters
++requiring unquantized inputs, and fused reduce-scatter use the existing
++projection path. This optimization does not change which layers are selected
++for online quantization.
++
+ ### Online quantization on unquantized layers from partially-quantized checkpoints
+ 
+ Online quantization can be used on already quantized checkpoints independently of their original `quant_method` (`modelopt`, `compressed-tensors`, `quark`, etc.), for layers that are left unquantized in the original checkpoint.
+diff --git a/tests/fusion/test_quant_activation_contract.py b/tests/fusion/test_quant_activation_contract.py
+index 5668512..74ff89d 100644
+--- a/tests/fusion/test_quant_activation_contract.py
++++ b/tests/fusion/test_quant_activation_contract.py
+@@ -14,6 +14,8 @@ from vllm.model_executor.kernels.linear import (
+     _POSSIBLE_INT8_KERNELS,
+     _POSSIBLE_MXFP8_KERNELS,
+     _POSSIBLE_NVFP4_KERNELS,
++    DeepGemmFp8BlockLinearKernel,
++    FlashInferFp8DeepGemmDynamicBlockLinearKernel,
+ )
+ from vllm.model_executor.kernels.linear.fp8.aiter import (
+     AiterHipbMMPerTokenFp8LinearKernel,
+@@ -120,6 +122,8 @@ from vllm.utils.import_utils import has_humming
+ 
+ # The only backends that consume a pre-quantized activation.
+ SUPPORTING = {
++    DeepGemmFp8BlockLinearKernel,
++    FlashInferFp8DeepGemmDynamicBlockLinearKernel,
+     CutlassFp8LinearKernel,
+     CutlassFp8BlockLinearKernel,
+     FlashInferTrtllmFp8BlockLinearKernel,
+@@ -186,6 +190,10 @@ def _probe(cls: type):
+             input_dtype=torch.bfloat16,
+             out_dtype=torch.bfloat16,
+         )
++    if cls is DeepGemmFp8BlockLinearKernel:
++        obj.accepts_k128 = True
++    elif cls is FlashInferFp8DeepGemmDynamicBlockLinearKernel:
++        obj.fallback = _probe(DeepGemmFp8BlockLinearKernel)
+     return obj
+ 
+ 
+diff --git a/tests/kernels/test_sm90_wo_a_fp8.py b/tests/kernels/test_sm90_wo_a_fp8.py
+new file mode 100644
+index 0000000..39f5e7d
+--- /dev/null
++++ b/tests/kernels/test_sm90_wo_a_fp8.py
+@@ -0,0 +1,113 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""SM90 grouped output projection with a K128 quantizing epilogue."""
++
++import pytest
++import torch
++
++from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++    per_token_group_quant_fp8,
++)
++from vllm.platforms import current_platform
++from vllm.utils.deep_gemm import fp8_einsum, is_deep_gemm_supported
++
++pytestmark = pytest.mark.skipif(
++    not current_platform.is_cuda()
++    or not current_platform.is_device_capability_family(90)
++    or not is_deep_gemm_supported(),
++    reason="Requires Hopper and the DeepGEMM reference",
++)
++
++
++@pytest.mark.parametrize("m", [32, 35, 128, 129, 512, 1025])
++@torch.inference_mode()
++def test_grouped_wo_a_matches_bf16_then_k128(m: int) -> None:
++    """Check both tiles, a partial tile, TMA padding and BF16 rounding."""
++    torch.manual_seed(17)
++    dtype = torch.float8_e4m3fn
++    pitch = (m + 3) // 4 * 4
++    with torch.device("cuda"):
++        a = (torch.randn(8, m, 4096) * 48).to(dtype).transpose(0, 1)
++        a[0].zero_()
++        b = (torch.randn(8, 1024, 4096) * 48).to(dtype)
++        sa = torch.exp2(torch.randint(-9, -2, (8, 32, pitch)).float())
++        sa = sa.permute(2, 0, 1)[:m]
++        sb = torch.exp2(torch.randint(-12, -5, (8, 8, 32)).float())
++        z = torch.empty((m, 8, 1024), dtype=torch.bfloat16)
++        q = torch.empty((m, 8192), dtype=dtype)
++        s = torch.empty_strided((m, 64), (1, pitch), dtype=torch.float32)
++
++    fp8_einsum("bhr,hdr->bhd", (a, sa), (b, sb), z, recipe=(1, 128, 128))
++    expected, scales = per_token_group_quant_fp8(
++        z.flatten(1),
++        128,
++        column_major_scales=True,
++        tma_aligned_scales=True,
++        use_ue8m0=True,
++    )
++    torch.ops._C.sm90_wo_a_fp8_out(a, sa, b, sb, q, s)
++    assert s.stride() == scales.stride()
++    assert torch.equal(s, scales)
++    assert torch.equal(q.view(torch.uint8), expected.view(torch.uint8))
++
++    if m == 35:
++        with pytest.raises(RuntimeError, match="TMA output scales"):
++            torch.ops._C.sm90_wo_a_fp8_out(a, sa, b, sb, q, s.contiguous())
++
++
++@torch.inference_mode()
++def test_sm90_wo_b_consumes_only_tma_scales(dist_init, workspace_init):
++    """A 35-row input distinguishes aligned scales from ordinary K128."""
++    import vllm.envs as envs
++    from tests.config_utils import create_test_vllm_config
++    from vllm.config import CompilationConfig, set_current_vllm_config
++    from vllm.config.quantization import QuantizationConfigArgs
++    from vllm.model_executor.layers.fusion.quant_activation import (
++        QuantizedActivation,
++        get_input_quant_key,
++    )
++    from vllm.model_executor.layers.linear import RowParallelLinear
++    from vllm.model_executor.layers.quantization.online.base import (
++        OnlineQuantizationConfig,
++    )
++    from vllm.model_executor.layers.quantization.utils.quant_utils import (
++        ScaleLayout,
++        kFp8Dynamic128Sym,
++    )
++    from vllm.utils.torch_utils import set_default_torch_dtype
++
++    cfg = create_test_vllm_config(
++        model_config_kwargs={"dtype": "bfloat16"},
++        compilation_config=CompilationConfig(mode=0),
++    )
++    cfg.kernel_config.linear_backend = "deep_gemm"
++    config = OnlineQuantizationConfig(QuantizationConfigArgs(linear="fp8_per_block"))
++    with (
++        set_current_vllm_config(cfg),
++        set_default_torch_dtype(torch.bfloat16),
++        torch.device("cuda"),
++    ):
++        layer = RowParallelLinear(
++            256, 256, bias=False, return_bias=False, quant_config=config
++        )
++        layer.weight.weight_loader(layer.weight, torch.ones((256, 256)))
++        layout = ScaleLayout.COLUMN_MAJOR_TMA
++        assert get_input_quant_key(layer) is None
++        key = get_input_quant_key(layer, layout)
++        x = torch.exp2((torch.arange(70) % 5).float()).bfloat16()
++        x = x.view(35, 2).repeat_interleave(128, dim=1)
++        if not (
++            envs.VLLM_USE_DEEP_GEMM_E8M0 and envs.VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES
++        ):
++            assert key is None
++            assert torch.isfinite(layer(x)).all()
++            return
++        assert key == kFp8Dynamic128Sym
++        q, s = per_token_group_quant_fp8(
++            x, 128, column_major_scales=True, tma_aligned_scales=True, use_ue8m0=True
++        )
++        assert torch.equal(
++            layer(QuantizedActivation(q, s, x.dtype, x.shape, key, layout)), layer(x)
++        )
++        with pytest.raises(ValueError, match="TMA-aligned"):
++            layer(QuantizedActivation(q, s.contiguous(), x.dtype, x.shape, key, layout))
+diff --git a/vllm/model_executor/kernels/linear/fp8/block_base.py b/vllm/model_executor/kernels/linear/fp8/block_base.py
+index bc28238..b37ddae 100644
+--- a/vllm/model_executor/kernels/linear/fp8/block_base.py
++++ b/vllm/model_executor/kernels/linear/fp8/block_base.py
+@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
+ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+     process_fp8_weight_block_strategy,
+ )
++from vllm.model_executor.layers.quantization.utils.quant_utils import ScaleLayout
+ from vllm.model_executor.utils import replace_parameter
+ 
+ from ..base import (
+@@ -113,10 +114,23 @@ class Fp8BlockLinearKernel(MMLinearKernel[Fp8LinearLayerConfig, FP8BlockParams],
+         input_scale = params.input_scale
+         scale_up = params.input_scale_ub
+ 
+-        qa = as_quantized_activation(x, self.input_quant_key())
+-        if qa is not None:
++        if isinstance(x, QuantizedActivation):
++            qa = as_quantized_activation(
++                x, self.input_quant_key(), self.input_scale_layout()
++            )
++            assert qa is not None
+             # Quantized by the producer (see input_quant_key).
+             qa = qa.flatten()
++            if qa.scale_layout == ScaleLayout.COLUMN_MAJOR_TMA:
++                m, k = qa.data.shape
++                if not (
++                    qa.data.dtype == torch.float8_e4m3fn
++                    and qa.data.is_contiguous()
++                    and qa.scale.dtype == torch.float32
++                    and qa.scale.shape == (m, k // 128)
++                    and qa.scale.stride() == (1, (m + 3) // 4 * 4)
++                ):
++                    raise ValueError("Expected E4M3 with TMA-aligned K128 scales")
+             output_shape = [*qa.orig_shape[:-1], weight.shape[0]]
+             output = self.apply_block_scaled_mm(
+                 A=qa.data, B=weight, As=qa.scale, Bs=weight_scale
+diff --git a/vllm/model_executor/kernels/linear/fp8/deep_gemm.py b/vllm/model_executor/kernels/linear/fp8/deep_gemm.py
+index cb1894b..ebc9ef1 100644
+--- a/vllm/model_executor/kernels/linear/fp8/deep_gemm.py
++++ b/vllm/model_executor/kernels/linear/fp8/deep_gemm.py
+@@ -11,6 +11,9 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+ )
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     GroupShape,
++    QuantKey,
++    ScaleLayout,
++    kFp8Dynamic128Sym,
+ )
+ from vllm.model_executor.utils import replace_parameter
+ from vllm.platforms import current_platform
+@@ -36,6 +39,13 @@ class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
+     def __init__(self, config: Fp8LinearLayerConfig):
+         super().__init__(config)
+         self.use_deep_gemm_e8m0 = is_deep_gemm_e8m0_used()
++        self.accepts_k128 = (
++            self.use_deep_gemm_e8m0
++            and envs.VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES
++            and current_platform.is_device_capability_family(90)
++            and config.activation_quant_key == kFp8Dynamic128Sym
++            and QuantFP8.enabled()
++        )
+         self.requant_input_dtype = torch.float32
+         act_scale_descriptor = config.activation_quant_key.scale
+         weight_group = config.weight_quant_key.scale.group_shape
+@@ -93,6 +103,12 @@ class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
+             return False, "The provided metadata is not supported."
+         return True, None
+ 
++    def input_quant_key(self) -> QuantKey | None:
++        return kFp8Dynamic128Sym if self.accepts_k128 else None
++
++    def input_scale_layout(self) -> ScaleLayout:
++        return ScaleLayout.COLUMN_MAJOR_TMA
++
+     def process_weights_after_loading(self, layer):
+         super().process_weights_after_loading(layer)
+         params = self._get_layer_params(layer)
+diff --git a/vllm/model_executor/kernels/linear/fp8/flashinfer.py b/vllm/model_executor/kernels/linear/fp8/flashinfer.py
+index c269551..9fdc18c 100644
+--- a/vllm/model_executor/kernels/linear/fp8/flashinfer.py
++++ b/vllm/model_executor/kernels/linear/fp8/flashinfer.py
+@@ -14,6 +14,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     GroupShape,
+     QuantKey,
++    ScaleLayout,
+     kFp8StaticTensorSym,
+ )
+ from vllm.platforms import current_platform
+@@ -182,6 +183,12 @@ class FlashInferFp8DeepGemmDynamicBlockLinearKernel(Fp8BlockDynamicLinearKernel)
+         self.base: FlashInferFp8BlockLinearKernel
+         self.fallback: DeepGemmFp8BlockLinearKernel
+ 
++    def input_quant_key(self) -> QuantKey | None:
++        return self.fallback.input_quant_key()
++
++    def input_scale_layout(self) -> ScaleLayout:
++        return self.fallback.input_scale_layout()
++
+     def process_weights_after_loading(self, layer: torch.nn.Module):
+         # DeepGEMM need post-processing; both kernels share the same
+         # parameter tensor layout so processing once is sufficient.
+@@ -194,6 +201,10 @@ class FlashInferFp8DeepGemmDynamicBlockLinearKernel(Fp8BlockDynamicLinearKernel)
+         As: torch.Tensor,
+         Bs: torch.Tensor,
+     ) -> torch.Tensor:
++        # A plain tensor gets a 1-D placeholder for As. Only validated,
++        # pre-quantized inputs carry a 2-D scale matrix.
++        if A.dtype == torch.float8_e4m3fn and As.ndim == 2:
++            return self.fallback.apply_block_scaled_mm(A, B, As, Bs)
+         group_size = self.weight_group_shape.col
+         use_deep_gemm_e8m0 = self.fallback.use_deep_gemm_e8m0
+ 
+diff --git a/vllm/model_executor/layers/quantization/online/fp8.py b/vllm/model_executor/layers/quantization/online/fp8.py
+index e6faf8c..dbde4ec 100644
+--- a/vllm/model_executor/layers/quantization/online/fp8.py
++++ b/vllm/model_executor/layers/quantization/online/fp8.py
+@@ -51,6 +51,7 @@ from vllm.model_executor.layers.quantization.online.requantization import (
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     GroupShape,
+     QuantKey,
++    ScaleLayout,
+     amax_for_moe_weight_quant,
+     amax_for_tp_weight_quant,
+     create_fp8_quant_key,
+@@ -414,6 +415,8 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
+             del layer.weight_scale
+ 
+         self.fp8_linear.process_weights_after_loading(layer)
++        if self.fp8_linear.input_scale_layout() == ScaleLayout.COLUMN_MAJOR_TMA:
++            expose_input_quant_key(layer, self.fp8_linear)
+         self.release_requantization_source_weights(layer)
+ 
+         # Prevent duplicate processing (e.g., during weight reload)
+diff --git a/vllm/model_executor/layers/quantization/utils/quant_utils.py b/vllm/model_executor/layers/quantization/utils/quant_utils.py
+index 5f10bdc..cd6a31b 100644
+--- a/vllm/model_executor/layers/quantization/utils/quant_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/quant_utils.py
+@@ -155,6 +155,8 @@ class ScaleLayout(Enum):
+ 
+     # (M, K // group_size), contiguous.
+     ROW_MAJOR = auto()
++    # FP32 [M, K // group_size] with strides (1, round_up(M, 4)).
++    COLUMN_MAJOR_TMA = auto()
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+diff --git a/vllm/models/deepseek_v41/nvidia/ops/o_proj.py b/vllm/models/deepseek_v41/nvidia/ops/o_proj.py
+index 66e541f..3b517ec 100644
+--- a/vllm/models/deepseek_v41/nvidia/ops/o_proj.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/o_proj.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""DSV4.1 output projection with a small-batch SM100/SM103 fusion."""
++"""DSV4.1 output projection with fused WO-A on Hopper and Blackwell."""
+ 
+ from collections.abc import Callable
+ 
+@@ -15,7 +15,14 @@ from vllm.model_executor.layers.fusion.quant_activation import (
+     QuantizedActivation,
+     get_input_quant_key,
+ )
+-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    ScaleLayout,
++    kFp8Dynamic128Sym,
++    kMxfp8Dynamic,
++)
++from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (
++    fused_inv_rope_fp8_quant,
++)
+ from vllm.platforms import current_platform
+ 
+ 
+@@ -83,6 +90,54 @@ def register_dsv41_o_proj_warmup(layer: nn.Module) -> None:
+         _FUSED_WO_A_KERNEL.register_warmup(**_fused_wo_a_shape(layer))
+ 
+ 
++def _can_fuse_sm90_wo_a(layer: nn.Module) -> bool:
++    # The pre-quantized path does not materialize either BF16 adapter input.
++    return (
++        layer.n_local_groups == 8
++        and layer.n_local_heads == 64
++        and layer.o_lora_rank == 1024
++        and (layer.nope_head_dim, layer.rope_head_dim) == (448, 64)
++        and layer.gemm_rs is None
++        and not getattr(layer.wo_a, "requires_unquantized_input", False)
++        and layer.wo_a.tp_size == 1
++        and layer._einsum_recipe == (1, 128, 128)
++        and layer.wo_a.weight.dtype == torch.float8_e4m3fn
++        and layer.wo_a.weight.shape == (8, 1024, 4096)
++        and layer.wo_a.weight.is_contiguous()
++        and getattr(layer.wo_a, "weight_scale_inv", None) is not None
++        and layer.wo_a.weight_scale_inv.shape == (8, 8, 32)
++        and layer.wo_a.weight_scale_inv.dtype == torch.float32
++        and get_input_quant_key(layer.wo_b, ScaleLayout.COLUMN_MAJOR_TMA)
++        == kFp8Dynamic128Sym
++        and hasattr(torch.ops._C, "sm90_wo_a_fp8_out")
++    )
++
++
++def _sm90_wo_a(
++    layer: nn.Module, o: torch.Tensor, positions: torch.Tensor
++) -> QuantizedActivation:
++    a, sa = fused_inv_rope_fp8_quant(
++        o,
++        positions,
++        layer.rotary_emb.cos_sin_cache,
++        n_groups=8,
++        heads_per_group=8,
++        nope_dim=448,
++        rope_dim=64,
++        quant_group_size=128,
++        tma_aligned_scales=False,
++    )
++    m = a.shape[0]
++    q = a.new_empty((m, 8192))
++    s = sa.new_empty((64, (m + 3) // 4 * 4)).T[:m]
++    torch.ops._C.sm90_wo_a_fp8_out(
++        a, sa, layer.wo_a.weight, layer.wo_a.weight_scale_inv, q, s
++    )
++    return QuantizedActivation(
++        q, s, o.dtype, q.shape, kFp8Dynamic128Sym, ScaleLayout.COLUMN_MAJOR_TMA
++    )
++
++
+ def dsv41_o_proj(
+     layer: nn.Module,
+     attn_out: torch.Tensor,
+@@ -94,8 +149,16 @@ def dsv41_o_proj(
+     `wo_b_proj` replaces `layer._wo_b_proj`. With `early_trigger`, the
+     fused WO-A launches `wo_b_proj` (PDL) right after its TMEM allocation,
+     for a `wo_b_proj` that loads its weights before its grid wait."""
+-    wo_b_proj = wo_b_proj or layer._wo_b_proj
+     o = attn_out[:, : layer.n_local_heads, :]
++    # Keep FlashInfer swapAB for small M and DeepGEMM for large prefills.
++    if (
++        wo_b_proj is None
++        and 32 <= o.shape[0] <= 2048
++        and current_platform.is_device_capability_family(90)
++        and _can_fuse_sm90_wo_a(layer)
++    ):
++        return layer._wo_b_proj(_sm90_wo_a(layer, o, positions))
++    wo_b_proj = wo_b_proj or layer._wo_b_proj
+     cos_sin_cache = layer.rotary_emb.cos_sin_cache
+     if 1 <= o.shape[0] <= _fused_wo_a_max_tokens(layer) and _can_fuse_wo_a(layer):
+         from .fused_wo_a import _FUSED_WO_A_KERNEL

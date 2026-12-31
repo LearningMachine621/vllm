@@ -1,0 +1,12 @@
+{
+  "status": "INPUTS_ONLY_NO_MODEL",
+  "data_sha256": {
+    "train": "17f347dc51477c50d4efb83959dbb7c56297aba886e5544ee2aaed3024813465",
+    "test": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
+    "math500": "35dc41080a3680858b27fa7e0533d2d547825316fc5dafe5d316f4ccc5a06132"
+  },
+  "official_gsm8k_prompts_and_labels": 1319,
+  "math_gold_roundtrip": 500,
+  "dp8_partition_cases": 20,
+  "gsm8k_source_sha256": "a451f28031a9d7ba30e2392a3d661bf728cf0b31c67ea5ea3e16d88b563b00f7"
+}

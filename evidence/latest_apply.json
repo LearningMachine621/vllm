@@ -1,0 +1,7 @@
+{
+  "tested": "cf7709fcc01a39eb5b86f65361e297f150f8557b",
+  "checked": "4fe34243e1a58d74dfa06100300859996dff04f1",
+  "matching": 16,
+  "patch": "4df25fd53af161b09c4861e0b63d7c37d9d8d0a2b3a11bdd19cc3fafe122b390",
+  "scope": "patch application, diff check and all changed file hashes only"
+}

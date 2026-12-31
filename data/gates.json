@@ -1,0 +1,10 @@
+{
+  "kernel": "FlashInferFp8DeepGemmDynamicBlockLinearKernel",
+  "fp8_used": {
+    "callback": false,
+    "wo_a_needs_bf16": false,
+    "wo_b_needs_bf16": false,
+    "gemm_rs_bound": false,
+    "eligible": true
+  }
+}

@@ -1,0 +1,12 @@
+optional_cuda_sources(sm90_wo_a_fp8
+    ARCHS 12.8: 9.0a
+    SRCS
+      "csrc/attention/dsa/sm90_wo_a_fp8.cu"
+      "csrc/attention/dsa/sm90_wo_a_fp8_64.cu"
+      "csrc/attention/dsa/sm90_wo_a_fp8_128.cu"
+  )
+-- GATE PASS targets=9.0 CUDA=12.8 images=code=sm_90a defs=
+-- GATE PASS targets=9.0a CUDA=13.0 images=code=sm_90a defs=
+-- GATE PASS targets=10.0;12.0 CUDA=13.0 images= defs=
+-- GATE PASS targets=8.0;8.9 CUDA=12.9 images= defs=
+-- GATE PASS targets=7.5;8.0;8.9;9.0;10.0;12.0 CUDA=13.0 images=code=sm_90a defs=

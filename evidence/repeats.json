@@ -1,0 +1,36 @@
+{
+  "replications": {
+    "reference": [
+      1195,
+      1195,
+      1185
+    ],
+    "candidate": [
+      1200,
+      1179,
+      1185
+    ],
+    "reference_accuracy_pct": 90.34622188526662,
+    "candidate_accuracy_pct": 90.06823351023503,
+    "delta_pp": -0.2779883750315895,
+    "ci95_pp": [
+      -0.986226939600707,
+      0.45489006823351014
+    ],
+    "mixed_correctness_count": [
+      125,
+      111
+    ]
+  },
+  "probes": 320,
+  "actual_rows": [
+    128,
+    257
+  ],
+  "totals": {
+    "elements": 504627200,
+    "scales": 3942400,
+    "code_diff": 0,
+    "scale_diff": 0
+  }
+}
