@@ -139,6 +139,12 @@ steps:
   timeout_in_minutes: 30
   device: h100
   source_file_dependencies:
+  - csrc/attention/dsa/
+  - vllm/models/deepseek_v41/nvidia/ops/o_proj.py
+  - vllm/model_executor/kernels/linear/fp8/
+  - vllm/model_executor/layers/quantization/online/fp8.py
+  - vllm/model_executor/layers/quantization/utils/quant_utils.py
+  - tests/kernels/test_sm90_wo_a_fp8.py
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - vllm/models/deepseek_v4/common/ops/
   - tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
@@ -160,6 +166,7 @@ steps:
   commands:
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py
+    - pytest -v -s tests/kernels/test_sm90_wo_a_fp8.py
     # DeepSeek-V4.1 CuTe DSL mHC boundary on SM90
     - pytest -v -s tests/kernels/mhc/test_mhc_kernels.py -k boundary
     - >-

@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     process_fp8_weight_block_strategy,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import ScaleLayout
 from vllm.model_executor.utils import replace_parameter
 
 from ..base import (
@@ -113,10 +114,23 @@ class Fp8BlockLinearKernel(MMLinearKernel[Fp8LinearLayerConfig, FP8BlockParams],
         input_scale = params.input_scale
         scale_up = params.input_scale_ub
 
-        qa = as_quantized_activation(x, self.input_quant_key())
-        if qa is not None:
+        if isinstance(x, QuantizedActivation):
+            qa = as_quantized_activation(
+                x, self.input_quant_key(), self.input_scale_layout()
+            )
+            assert qa is not None
             # Quantized by the producer (see input_quant_key).
             qa = qa.flatten()
+            if qa.scale_layout == ScaleLayout.COLUMN_MAJOR_TMA:
+                m, k = qa.data.shape
+                if not (
+                    qa.data.dtype == torch.float8_e4m3fn
+                    and qa.data.is_contiguous()
+                    and qa.scale.dtype == torch.float32
+                    and qa.scale.shape == (m, k // 128)
+                    and qa.scale.stride() == (1, (m + 3) // 4 * 4)
+                ):
+                    raise ValueError("Expected E4M3 with TMA-aligned K128 scales")
             output_shape = [*qa.orig_shape[:-1], weight.shape[0]]
             output = self.apply_block_scaled_mm(
                 A=qa.data, B=weight, As=qa.scale, Bs=weight_scale

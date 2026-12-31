@@ -580,6 +580,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
                      "${CUDA_ARCHS}")
     endif()
 
+  optional_cuda_sources(sm90_wo_a_fp8
+    ARCHS 12.8: 9.0a
+    SRCS
+      "csrc/attention/dsa/sm90_wo_a_fp8.cu"
+      "csrc/attention/dsa/sm90_wo_a_fp8_64.cu"
+      "csrc/attention/dsa/sm90_wo_a_fp8_128.cu"
+  )
+
   optional_cuda_sources(dsv3_fused_a_gemm
     ARCHS ${SM90_PLUS_ARCHS}
     SRCS "csrc/dsv3_fused_a_gemm.cu"

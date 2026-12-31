@@ -51,6 +51,7 @@ from vllm.model_executor.layers.quantization.online.requantization import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
+    ScaleLayout,
     amax_for_moe_weight_quant,
     amax_for_tp_weight_quant,
     create_fp8_quant_key,
@@ -414,6 +415,8 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
             del layer.weight_scale
 
         self.fp8_linear.process_weights_after_loading(layer)
+        if self.fp8_linear.input_scale_layout() == ScaleLayout.COLUMN_MAJOR_TMA:
+            expose_input_quant_key(layer, self.fp8_linear)
         self.release_requantization_source_weights(layer)
 
         # Prevent duplicate processing (e.g., during weight reload)

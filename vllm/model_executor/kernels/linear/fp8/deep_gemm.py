@@ -11,6 +11,9 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
+    QuantKey,
+    ScaleLayout,
+    kFp8Dynamic128Sym,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
@@ -36,6 +39,13 @@ class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
     def __init__(self, config: Fp8LinearLayerConfig):
         super().__init__(config)
         self.use_deep_gemm_e8m0 = is_deep_gemm_e8m0_used()
+        self.accepts_k128 = (
+            self.use_deep_gemm_e8m0
+            and envs.VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES
+            and current_platform.is_device_capability_family(90)
+            and config.activation_quant_key == kFp8Dynamic128Sym
+            and QuantFP8.enabled()
+        )
         self.requant_input_dtype = torch.float32
         act_scale_descriptor = config.activation_quant_key.scale
         weight_group = config.weight_quant_key.scale.group_shape
@@ -92,6 +102,12 @@ class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
         ):
             return False, "The provided metadata is not supported."
         return True, None
+
+    def input_quant_key(self) -> QuantKey | None:
+        return kFp8Dynamic128Sym if self.accepts_k128 else None
+
+    def input_scale_layout(self) -> ScaleLayout:
+        return ScaleLayout.COLUMN_MAJOR_TMA
 
     def process_weights_after_loading(self, layer):
         super().process_weights_after_loading(layer)

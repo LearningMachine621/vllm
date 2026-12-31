@@ -155,6 +155,8 @@ class ScaleLayout(Enum):
 
     # (M, K // group_size), contiguous.
     ROW_MAJOR = auto()
+    # FP32 [M, K // group_size] with strides (1, round_up(M, 4)).
+    COLUMN_MAJOR_TMA = auto()
 
 
 @dataclass(frozen=True, slots=True)

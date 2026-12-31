@@ -14,6 +14,8 @@ from vllm.model_executor.kernels.linear import (
     _POSSIBLE_INT8_KERNELS,
     _POSSIBLE_MXFP8_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
+    DeepGemmFp8BlockLinearKernel,
+    FlashInferFp8DeepGemmDynamicBlockLinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.aiter import (
     AiterHipbMMPerTokenFp8LinearKernel,
@@ -120,6 +122,8 @@ from vllm.utils.import_utils import has_humming
 
 # The only backends that consume a pre-quantized activation.
 SUPPORTING = {
+    DeepGemmFp8BlockLinearKernel,
+    FlashInferFp8DeepGemmDynamicBlockLinearKernel,
     CutlassFp8LinearKernel,
     CutlassFp8BlockLinearKernel,
     FlashInferTrtllmFp8BlockLinearKernel,
@@ -186,6 +190,10 @@ def _probe(cls: type):
             input_dtype=torch.bfloat16,
             out_dtype=torch.bfloat16,
         )
+    if cls is DeepGemmFp8BlockLinearKernel:
+        obj.accepts_k128 = True
+    elif cls is FlashInferFp8DeepGemmDynamicBlockLinearKernel:
+        obj.fallback = _probe(DeepGemmFp8BlockLinearKernel)
     return obj
 
 

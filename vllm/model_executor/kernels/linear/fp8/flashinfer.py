@@ -14,6 +14,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
+    ScaleLayout,
     kFp8StaticTensorSym,
 )
 from vllm.platforms import current_platform
@@ -182,6 +183,12 @@ class FlashInferFp8DeepGemmDynamicBlockLinearKernel(Fp8BlockDynamicLinearKernel)
         self.base: FlashInferFp8BlockLinearKernel
         self.fallback: DeepGemmFp8BlockLinearKernel
 
+    def input_quant_key(self) -> QuantKey | None:
+        return self.fallback.input_quant_key()
+
+    def input_scale_layout(self) -> ScaleLayout:
+        return self.fallback.input_scale_layout()
+
     def process_weights_after_loading(self, layer: torch.nn.Module):
         # DeepGEMM need post-processing; both kernels share the same
         # parameter tensor layout so processing once is sufficient.
@@ -194,6 +201,10 @@ class FlashInferFp8DeepGemmDynamicBlockLinearKernel(Fp8BlockDynamicLinearKernel)
         As: torch.Tensor,
         Bs: torch.Tensor,
     ) -> torch.Tensor:
+        # A plain tensor gets a 1-D placeholder for As. Only validated,
+        # pre-quantized inputs carry a 2-D scale matrix.
+        if A.dtype == torch.float8_e4m3fn and As.ndim == 2:
+            return self.fallback.apply_block_scaled_mm(A, B, As, Bs)
         group_size = self.weight_group_shape.col
         use_deep_gemm_e8m0 = self.fallback.use_deep_gemm_e8m0
 

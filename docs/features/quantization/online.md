@@ -272,6 +272,25 @@ VLLM_ROCM_USE_AITER=1 vllm serve mistralai/Mistral-Large-4-1T-A52B \
 
     Checkpoint-exclusion policy is not enforced by online quantization/re-quantization. Only exclusion through `--quantization-config.targets`/`--quantization-config.ignore` is enforced. 
 
+### Hopper FP8 output projections on DeepSeek-V4.1-Flash
+
+To select block FP8 for both output projections of the 40 main layers, use
+the following target in a TP1 deployment:
+
+```bash
+--quantization-config '{"targets":{"re:^(?:language_model[.])?model[.]layers[.](?:[0-9]|[1-3][0-9])[.]attn[.]wo_[ab]$":"fp8_per_block"}}'
+```
+
+On SM90, the grouped `wo_a` GEMM can quantize its result directly for
+`wo_b`. It rounds the accumulator to BF16 in registers and emits E4M3
+with one power-of-two FP32 scale per 128 columns. The fused path requires
+the CUDA FP8 quantizer, DeepGEMM with E8M0 and TMA-aligned scales, and a
+compatible `wo_b` backend. The dynamic FlashInfer/DeepGEMM backend keeps
+its small-batch path. Batches outside 32–2,048 local token rows, adapters
+requiring unquantized inputs, and fused reduce-scatter use the existing
+projection path. This optimization does not change which layers are selected
+for online quantization.
+
 ### Online quantization on unquantized layers from partially-quantized checkpoints
 
 Online quantization can be used on already quantized checkpoints independently of their original `quant_method` (`modelopt`, `compressed-tensors`, `quark`, etc.), for layers that are left unquantized in the original checkpoint.
